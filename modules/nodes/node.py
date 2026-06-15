@@ -425,8 +425,8 @@ class SaveImageWithMetaData:
             finally:
                 try:
                     img.close()
-                except Exception:
-                    pass
+                except (OSError, ValueError) as e:
+                    self._log(f"frame {batch_number + 1}/{images_length}: image close warning: {e}")
                 del img
                 gc.collect()
 
