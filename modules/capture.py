@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import inspect
 from collections import defaultdict
 from . import hook
 from .defs.captures import CAPTURE_FIELD_LIST
@@ -10,7 +11,6 @@ from .utils.log import print_warning
 
 from nodes import NODE_CLASS_MAPPINGS
 from .trace import Trace
-from execution import get_input_data
 from comfy_execution.graph import DynamicPrompt
 
 
@@ -21,23 +21,38 @@ class OutputCacheCompat:
     def __init__(self, cache):
         self._cache = cache
 
-    def get_output_cache(self, input_unique_id, unique_id=None):
-        # For version 0.3.67 and newer
-        if hasattr(self._cache, "get"):
-            return self._cache.get(input_unique_id)
+    def _lookup_cached(self, input_unique_id, unique_id=None):
+        # Newer ComfyUI cache objects expose an async get() and a sync get_local().
+        # This shim is used from synchronous metadata capture code, so prefer the
+        # synchronous accessors and reject awaitable results from get().
+        get_local = getattr(self._cache, "get_local", None)
+        if callable(get_local):
+            return get_local(input_unique_id)
+
+        get_cache = getattr(self._cache, "get_cache", None)
+        if callable(get_cache):
+            try:
+                return get_cache(input_unique_id, unique_id)
+            except TypeError:
+                return get_cache(input_unique_id)
+
+        getter = getattr(self._cache, "get", None)
+        if callable(getter):
+            result = getter(input_unique_id)
+            if not inspect.isawaitable(result):
+                return result
+
         return getattr(self._cache, "outputs", {}).get(input_unique_id, None)
 
+    def get_output_cache(self, input_unique_id, unique_id=None):
+        return self._lookup_cached(input_unique_id, unique_id)
+
     def get(self, input_unique_id):
-        # For version 0.3.66 and lower
-        if hasattr(self._cache, "get"):
-            return self._cache.get(input_unique_id)
-        return getattr(self._cache, "outputs", {}).get(input_unique_id, None)
-    
+        return self._lookup_cached(input_unique_id)
+
     # fix: https://github.com/edelvarden/comfyui_image_metadata_extension/issues/67
     def get_cache(self, input_unique_id, unique_id=None):
-        if hasattr(self._cache, "get_cache"):
-            return self._cache.get_cache(input_unique_id, unique_id)
-        return self.get_output_cache(input_unique_id, unique_id)
+        return self._lookup_cached(input_unique_id, unique_id)
 
 
 class Capture:
@@ -58,23 +73,44 @@ class Capture:
             outputs = None
 
         for node_id, obj in prompt.items():
-            class_type = obj["class_type"]
-            obj_class = NODE_CLASS_MAPPINGS[class_type]
-            node_inputs = obj["inputs"]
+            try:
+                class_type = obj.get("class_type")
+                node_inputs = obj.get("inputs") or {}
+            except AttributeError:
+                print_warning(f"Skipping malformed prompt node {node_id!r} while generating metadata")
+                continue
 
-            input_data = get_input_data(
-                node_inputs, obj_class, node_id, outputs, DynamicPrompt(prompt), extra_data
-            )
+            # Process field data mappings only for node classes that can contribute
+            # metadata. Resolving full input_data for every prompt node can pull
+            # large cached IMAGE/LATENT tensors through ComfyUI's cache API during
+            # the save node, which makes the output node unnecessarily expensive
+            # and can leave the UI waiting even after the image file appears.
+            metas = CAPTURE_FIELD_LIST.get(class_type)
+            if not metas:
+                continue
 
-            # Process field data mappings for the captured inputs
-            for node_class, metas in CAPTURE_FIELD_LIST.items():
-                if class_type != node_class:
-                    continue
+            obj_class = NODE_CLASS_MAPPINGS.get(class_type)
+            if obj_class is None:
+                print_warning(f"Skipping metadata for unknown node class {class_type!r} at node {node_id}")
+                continue
 
-                for meta, field_data in metas.items():
-                    # Skip invalidated nodes
-                    if field_data.get("validate") and not field_data["validate"](
-                        node_id, obj, prompt, extra_data, outputs, input_data
+            try:
+                get_input_data_func = hook.original_get_input_data or __import__("execution").get_input_data
+                input_data = get_input_data_func(
+                    node_inputs, obj_class, node_id, outputs, DynamicPrompt(prompt), extra_data
+                )
+            except Exception as e:
+                print_warning(f"Skipping metadata for node {node_id} ({class_type}): input resolution failed: {e}")
+                continue
+
+            for meta, field_data in metas.items():
+                try:
+                    # Skip invalidated nodes. Metadata capture must not abort image
+                    # saving if a validator fails on stale bytecode, a changed prompt
+                    # shape, or a third-party node with unexpected metadata.
+                    validator = field_data.get("validate")
+                    if validator and not validator(
+                            node_id, obj, prompt, extra_data, outputs, input_data
                     ):
                         continue
 
@@ -101,6 +137,9 @@ class Capture:
                         format_func = field_data.get("format")
                         v = cls._apply_formatting(value, input_data, format_func)
                         cls._append_value(inputs, meta, node_id, v)
+                except Exception as e:
+                    print_warning(f"Skipping metadata field {meta} for node {node_id} ({class_type}): {e}")
+                    continue
 
         return inputs
 
