@@ -1,3 +1,4 @@
+import gc
 import json
 import math
 import os
@@ -269,6 +270,48 @@ class SaveImageWithMetaData:
                 return True
         return False
 
+    @staticmethod
+    def _log(msg: str):
+        print(f"[ComfyUI Image Metadata Extension] {msg}", flush=True)
+
+    @staticmethod
+    def _image_to_pil(image):
+        """Convert a ComfyUI IMAGE frame to a PIL image without mutating cached tensors."""
+        if hasattr(image, "detach"):
+            # Keep the source tensor immutable. The original implementation created
+            # multiple full-size float numpy temporaries; for large frames this can
+            # briefly triple memory use inside the output node.
+            frame = image.detach().to(device="cpu", copy=True)
+            frame.clamp_(0, 1).mul_(255)
+            array = frame.byte().numpy()
+        else:
+            source = np.asarray(image)
+            if np.issubdtype(source.dtype, np.floating):
+                frame = np.empty(source.shape, dtype=np.float32)
+                np.clip(source, 0.0, 1.0, out=frame)
+                np.multiply(frame, 255.0, out=frame)
+                array = frame.astype(np.uint8)
+            else:
+                array = np.asarray(np.clip(source, 0, 255), dtype=np.uint8)
+
+        array = np.ascontiguousarray(array)
+        if array.ndim == 3 and array.shape[-1] == 1:
+            array = array[..., 0]
+        return Image.fromarray(array)
+
+    def _insert_exif_metadata(self, path, pnginfo_dict):
+        parameters = Capture.gen_parameters_str(pnginfo_dict)
+        if not parameters:
+            self._log(f"EXIF metadata skipped for {os.path.basename(path)}: empty parameters")
+            return
+
+        exif_bytes = piexif.dump({
+            "Exif": {
+                piexif.ExifIFD.UserComment: piexif.helper.UserComment.dump(parameters, encoding="unicode")
+            }
+        })
+        piexif.insert(exif_bytes, path)
+
     def save_images(self, images, filename_prefix="ComfyUI", subdirectory_name="", prompt=None,
                     extra_pnginfo=None, extra_metadata=None, output_format="png",
                     quality="max", metadata_scope="full",
@@ -280,8 +323,15 @@ class SaveImageWithMetaData:
         filename_prefix = filename_prefix.strip()
         segments = self.parse_filename_placeholders(filename_prefix)
 
+        self._log(
+            "save_images start "
+            f"batch={len(images)} shape={tuple(images.shape) if hasattr(images, 'shape') else 'unknown'} "
+            f"format={base_format} workflow_json={save_workflow_json} metadata_scope={metadata_scope}"
+        )
+
         if metadata_scope in [MetadataScope.FULL, MetadataScope.PARAMETERS_ONLY] or self.needs_pnginfo_in_filename(segments):
             if pnginfo_dict is None:
+                self._log("metadata generation start")
                 try:
                     pnginfo_dict = self.gen_pnginfo(prompt, prefer_nearest, unique_id)
                 except Exception as e:
@@ -290,6 +340,7 @@ class SaveImageWithMetaData:
                         f"without generated metadata: {e}"
                     )
                     pnginfo_dict = {}
+                self._log(f"metadata generation complete keys={list((pnginfo_dict or {}).keys())}")
 
         raw_filename_prefix = self.format_filename(
             filename_prefix, pnginfo_dict or {}, segments
@@ -320,6 +371,7 @@ class SaveImageWithMetaData:
         )
 
         os.makedirs(full_output_folder, exist_ok=True)
+        self._log(f"output folder ready path={full_output_folder}")
 
         results = list()
         images_length = len(images)
@@ -327,16 +379,6 @@ class SaveImageWithMetaData:
 
         # Process each image
         for batch_number, image in enumerate(images):
-            i = 255. * image.cpu().numpy()
-            img = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
-
-            # Prepare metadata
-            metadata = self.prepare_pnginfo(PngInfo(), pnginfo_dict, batch_number, images_length, prompt, extra_pnginfo, metadata_scope)
-            if metadata is not None:
-                for key, value in extra_metadata.items():
-                    metadata.add_text(key, value)
-
-            # Handle filename collision and batch number inclusion
             file = f"{filename}_{batch_number:05d}.{base_format}" if include_batch_num else f"{filename}.{base_format}"
             path = os.path.join(full_output_folder, file)
 
@@ -349,22 +391,44 @@ class SaveImageWithMetaData:
             last_image_filename = file
             quality_value = self.get_quality_value(quality)
 
-            # Save image based on format
-            if base_format == "webp":
-                img.save(path, "WEBP", lossless=(quality_value == 100), quality=quality_value)
-            elif base_format == "png":
-                img.save(path, pnginfo=metadata, compress_level=self.compress_level)
-            else:
-                img.save(path, optimize=True, quality=quality_value)
+            self._log(
+                f"frame {batch_number + 1}/{images_length}: convert start "
+                f"shape={tuple(image.shape) if hasattr(image, 'shape') else 'unknown'}"
+            )
+            img = self._image_to_pil(image)
+            self._log(f"frame {batch_number + 1}/{images_length}: convert complete mode={img.mode} size={img.size}")
 
-            # Insert EXIF for jpg/webp formats
-            if base_format in ["jpg", "webp"]:
-                exif_bytes = piexif.dump({
-                    "Exif": {
-                        piexif.ExifIFD.UserComment: piexif.helper.UserComment.dump(Capture.gen_parameters_str(pnginfo_dict), encoding="unicode")
-                    }
-                })
-                piexif.insert(exif_bytes, path)
+            try:
+                self._log(f"frame {batch_number + 1}/{images_length}: metadata prepare start")
+                metadata = self.prepare_pnginfo(PngInfo(), pnginfo_dict, batch_number, images_length, prompt, extra_pnginfo, metadata_scope)
+                if metadata is not None:
+                    for key, value in extra_metadata.items():
+                        metadata.add_text(key, value)
+                self._log(f"frame {batch_number + 1}/{images_length}: metadata prepare complete")
+
+                self._log(f"frame {batch_number + 1}/{images_length}: save start path={path}")
+                if base_format == "webp":
+                    img.save(path, "WEBP", lossless=(quality_value == 100), quality=quality_value)
+                elif base_format == "png":
+                    img.save(path, pnginfo=metadata, compress_level=self.compress_level)
+                else:
+                    img.save(path, optimize=True, quality=quality_value)
+                self._log(f"frame {batch_number + 1}/{images_length}: save complete path={path}")
+
+                # Insert EXIF for jpg/webp formats. Avoid rewriting a huge image file
+                # when generated parameters are empty, which happens in non-core/custom
+                # sampler workflows where full metadata cannot find Steps.
+                if base_format in ["jpg", "webp"]:
+                    self._log(f"frame {batch_number + 1}/{images_length}: EXIF insert start")
+                    self._insert_exif_metadata(path, pnginfo_dict)
+                    self._log(f"frame {batch_number + 1}/{images_length}: EXIF insert complete")
+            finally:
+                try:
+                    img.close()
+                except (OSError, ValueError) as e:
+                    self._log(f"frame {batch_number + 1}/{images_length}: image close warning: {e}")
+                del img
+                gc.collect()
 
             results.append({"filename": file, "subfolder": subfolder, "type": self.type})
 
@@ -377,9 +441,12 @@ class SaveImageWithMetaData:
             else:
                 json_filename = os.path.splitext(last_image_filename)[0] + ".json"
                 batch_json_file = os.path.join(full_output_folder, json_filename)
+                self._log(f"workflow JSON sidecar write start path={batch_json_file}")
                 with open(batch_json_file, "w", encoding="utf-8") as f:
                     json.dump(self.build_workflow_json_payload(workflow_json), f, allow_nan=False)
+                self._log(f"workflow JSON sidecar write complete path={batch_json_file}")
 
+        self._log(f"save_images complete files={len(results)}")
         return {"ui": {"images": results}}
 
     def prepare_pnginfo(self, metadata, pnginfo_dict, batch_number, total_images, prompt, extra_pnginfo, metadata_scope):
