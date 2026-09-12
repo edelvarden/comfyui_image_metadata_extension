@@ -4,6 +4,8 @@
 
 Custom node for [ComfyUI](https://github.com/comfyanonymous/ComfyUI). It adds additional metadata for saved images, ensuring compatibility with the Civitai website.
 
+## There is a fork of this node under the repo https://github.com/cyberdeliaAI/comfyui-cyberdelia-metadata/tree/main that is been maintain by CynerdeliaAI. Please use that one
+
 *This is a fork of [edelvarden/comfyui_image_metadata_extension](https://github.com/edelvarden/comfyui_image_metadata_extension) since it seems that edelvarden is no longer activally updating the node*
 
 **Key differences:**
